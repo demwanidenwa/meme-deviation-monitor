@@ -16,6 +16,7 @@ concurrency:
 
 permissions:
   contents: read
+  actions: write
 
 jobs:
   monitor:
@@ -23,6 +24,23 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+
+      # 定期実行(schedule)はGitHub側で遅延・取りこぼしがあるため、
+      # 開始直後に次の1本を workflow_dispatch で待機列に入れる（連鎖で途切れさせない）
+      - name: Queue next monitor run (chain)
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in 1 2 3; do
+            if gh workflow run monitor.yml --repo "${{ github.repository }}" --ref "${{ github.ref_name }}"; then
+              echo "queued next run"; exit 0
+            fi
+            sleep 10
+          done
+          echo "failed to queue next run"; exit 1
+
       - name: Run monitor (~55 min)
         env:
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
