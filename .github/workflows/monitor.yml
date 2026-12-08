@@ -1,0 +1,28 @@
+name: monitor
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+# 1本だけ実行し、次の1本を待機させる（実行中のものは中断しない）
+concurrency:
+  group: monitor
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run monitor (~55 min)
+        env:
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          HL_USER: ${{ secrets.HL_USER }}
+          RUN_SECONDS: '3300'
+        run: python3 -u monitor.py
