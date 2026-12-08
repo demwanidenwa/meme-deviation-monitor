@@ -4,6 +4,10 @@ on:
   schedule:
     - cron: '*/15 * * * *'
   workflow_dispatch:
+    inputs:
+      run_seconds:
+        description: 'ループ秒数（通常3300）'
+        default: '3300'
 
 # 1本だけ実行し、次の1本を待機させる（実行中のものは中断しない）
 concurrency:
@@ -24,5 +28,5 @@ jobs:
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
           HL_USER: ${{ secrets.HL_USER }}
-          RUN_SECONDS: '3300'
+          RUN_SECONDS: ${{ github.event.inputs.run_seconds || '3300' }}
         run: python3 -u monitor.py
