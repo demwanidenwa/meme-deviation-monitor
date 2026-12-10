@@ -1,6 +1,6 @@
 """Meme multi-coin 5m MA5 deviation monitor (Hyperliquid perps) - GitHub Actions version.
 
-Cycles through 16 meme perps, detects MA5 deviation signals, and POSTs them
+Cycles through 24 perps (16 memes + 8 added), detects MA5 deviation signals, and POSTs them
 to a routine webhook. Does not place trades itself.
 
 Secrets come from the environment (GitHub Actions secrets):
@@ -47,11 +47,20 @@ COINS = [
     "GRIFFAIN",
     "kBONK",
     "FARTCOIN",
+    # added 2026-12-10 (3.0% backtest: both halves positive, PF>=1.5, n>=10, 24h vol >= 1M USD)
+    "XMR",
+    "PONS",
+    "NEAR",
+    "LIT",
+    "PUMP",
+    "ONDO",
+    "UNI",
+    "EIGEN",
 ]
 
 # ~40s full cycle so each coin is checked every 30–60s.
 # candleSnapshot weight is 20 (+1 per 60 candles); we fetch ~12 bars so weight stays 20.
-# 16 * 20 = 320 weight/cycle; at 40s that is ~480/min, under the 1200/min IP cap.
+# 24 * 20 = 480 weight/cycle; at 40s that is ~720/min, under the 1200/min IP cap.
 TARGET_CYCLE_SEC = 40.0
 CANDLE_WEIGHT = 20
 MIDS_WEIGHT = 2
@@ -62,7 +71,7 @@ CANDLE_LOOKBACK = 12
 DEBOUNCE_SEC = 60
 POST_ATTEMPTS = 4  # initial + up to 3 retries
 POST_RETRY_SLEEP = 2
-ENTRY_PCT = 2.5
+ENTRY_PCT = 3.0
 TP_PCT = 1.0
 SL_LONG_MULT = 0.92
 SL_SHORT_MULT = 1.08
