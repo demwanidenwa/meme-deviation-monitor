@@ -86,10 +86,9 @@ ENTRY_PCT = 3.0
 TP_PCT = 1.0
 SL_LONG_MULT = 0.92
 SL_SHORT_MULT = 1.08
-# Entry gate (2026-12-12): new entries (open_long / open_short) are paused by default.
-# Exit monitoring for existing positions (close_tp / close_sl) keeps running.
-# Set env ALLOW_NEW_ENTRIES=true to resume new entries.
-ALLOW_NEW_ENTRIES = os.environ.get("ALLOW_NEW_ENTRIES", "false").strip().lower() in ("1", "true", "yes", "on")
+# Entry gate (2026-12-12): new entries resumed (2x isolated leverage in routine).
+# Set env ALLOW_NEW_ENTRIES=false to pause new entries while keeping exit monitoring active.
+ALLOW_NEW_ENTRIES = os.environ.get("ALLOW_NEW_ENTRIES", "true").strip().lower() in ("1", "true", "yes", "on")
 ENTRY_SIGNALS = ("open_long", "open_short")
 FETCH_TIMEOUT = 15
 HTTP_RETRIES = 3
