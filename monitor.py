@@ -86,6 +86,11 @@ ENTRY_PCT = 3.0
 TP_PCT = 1.0
 SL_LONG_MULT = 0.92
 SL_SHORT_MULT = 1.08
+# Entry gate (2026-12-12): new entries (open_long / open_short) are paused by default.
+# Exit monitoring for existing positions (close_tp / close_sl) keeps running.
+# Set env ALLOW_NEW_ENTRIES=true to resume new entries.
+ALLOW_NEW_ENTRIES = os.environ.get("ALLOW_NEW_ENTRIES", "false").strip().lower() in ("1", "true", "yes", "on")
+ENTRY_SIGNALS = ("open_long", "open_short")
 FETCH_TIMEOUT = 15
 HTTP_RETRIES = 3
 
@@ -480,6 +485,14 @@ def check_coin(
         )
     if not signal:
         return state
+    if signal in ENTRY_SIGNALS and not ALLOW_NEW_ENTRIES:
+        log(
+            f"entry gate closed: skip coin={coin} signal={signal} "
+            f"dev={dev_pct:.4f} (allow_new_entries=False, exits still monitored)"
+        )
+        if print_row:
+            print(f"{'':<10} -> entry gate closed, {signal} not sent")
+        return state
     if in_debounce(state["coins"][coin]) and not dry_run:
         log(f"debounce skip coin={coin} signal={signal}")
         return state
@@ -565,6 +578,11 @@ def main() -> int:
 
     state = new_state()
 
+    log(
+        f"monitor init allow_new_entries={ALLOW_NEW_ENTRIES}"
+        + ("" if ALLOW_NEW_ENTRIES else " (新規エントリー停止中、決済監視は継続)")
+    )
+
     if args.once:
         run_cycle(state, secret, args.dry_run, print_table=True, paced=False)
         return 0
@@ -572,7 +590,9 @@ def main() -> int:
     deadline = time.time() + RUN_SECONDS
     log(
         f"monitor start coins={len(COINS)} cycle={TARGET_CYCLE_SEC:.0f}s "
-        f"entry=±{ENTRY_PCT}% tp=|{TP_PCT}%| sl=±8% run={RUN_SECONDS:.0f}s"
+        f"entry=±{ENTRY_PCT}% tp=|{TP_PCT}%| sl=±8% run={RUN_SECONDS:.0f}s "
+        f"allow_new_entries={ALLOW_NEW_ENTRIES}"
+        + ("" if ALLOW_NEW_ENTRIES else " (新規エントリー停止中、決済監視は継続)")
     )
     while time.time() < deadline:
         try:
