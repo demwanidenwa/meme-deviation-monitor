@@ -1,6 +1,6 @@
 """Meme multi-coin 5m MA5 deviation monitor (Hyperliquid perps) - GitHub Actions version.
 
-Cycles through 24 perps (16 memes + 8 added), detects MA5 deviation signals, and POSTs them
+Cycles through 34 perps (16 memes + 8 added + 10 added), detects MA5 deviation signals, and POSTs them
 to a routine webhook. Does not place trades itself.
 
 Secrets come from the environment (GitHub Actions secrets):
@@ -56,6 +56,17 @@ COINS = [
     "ONDO",
     "UNI",
     "EIGEN",
+    # added 2026-12-11 (strict set +10 from expand30 backtest)
+    "TAO",
+    "UMA",
+    "JUP",
+    "ETHFI",
+    "JTO",
+    "STX",
+    "MET",
+    "BIO",
+    "BSV",
+    "IO",
 ]
 
 # ~40s full cycle so each coin is checked every 30–60s.
