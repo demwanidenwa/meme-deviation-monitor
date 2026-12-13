@@ -90,6 +90,8 @@ SL_SHORT_MULT = 1.08
 # Set env ALLOW_NEW_ENTRIES=false to pause new entries while keeping exit monitoring active.
 ALLOW_NEW_ENTRIES = os.environ.get("ALLOW_NEW_ENTRIES", "true").strip().lower() in ("1", "true", "yes", "on")
 ENTRY_SIGNALS = ("open_long", "open_short")
+# Long-only markets (2026-12-14): skip open_short new entries for these coins.
+LONG_ONLY_COINS = {"PONS"}
 FETCH_TIMEOUT = 15
 HTTP_RETRIES = 3
 
@@ -491,6 +493,14 @@ def check_coin(
         )
         if print_row:
             print(f"{'':<10} -> entry gate closed, {signal} not sent")
+        return state
+    if signal == "open_short" and coin in LONG_ONLY_COINS:
+        log(
+            f"long-only filter: skip coin={coin} signal={signal} "
+            f"dev={dev_pct:.4f} (long-only market)"
+        )
+        if print_row:
+            print(f"{'':<10} -> long-only filter, {signal} not sent")
         return state
     if in_debounce(state["coins"][coin]) and not dry_run:
         log(f"debounce skip coin={coin} signal={signal}")
