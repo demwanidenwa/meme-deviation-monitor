@@ -35,7 +35,8 @@ COINS = [
     "CASHCAT",
     "kFLOKI",
     "ANIME",
-    "PNUT",
+    # 2026-12-21: replaced delisted PNUT with ZEC (still 34 coins)
+    "ZEC",
     "TURBO",
     "POPCAT",
     "PEOPLE",
