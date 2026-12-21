@@ -84,8 +84,9 @@ POST_ATTEMPTS = 4  # initial + up to 3 retries
 POST_RETRY_SLEEP = 2
 ENTRY_PCT = 3.0
 TP_PCT = 1.0
-SL_LONG_MULT = 0.92
-SL_SHORT_MULT = 1.08
+# Stop loss tightened 8% -> 5% (2026-12-21, approved by deki after 55-trade loss analysis).
+SL_LONG_MULT = 0.95
+SL_SHORT_MULT = 1.05
 # Entry gate (2026-12-12): new entries resumed (2x isolated leverage in routine).
 # Set env ALLOW_NEW_ENTRIES=false to pause new entries while keeping exit monitoring active.
 ALLOW_NEW_ENTRIES = os.environ.get("ALLOW_NEW_ENTRIES", "true").strip().lower() in ("1", "true", "yes", "on")
@@ -272,24 +273,22 @@ def fetch_snapshot(coin: str, mid: float | None) -> tuple[float, float, float, b
     last_open = int(candles[-1]["t"])
     used_mid = False
     closes = [float(c["c"]) for c in candles]
-    if last_open == bucket:
-        if len(closes) < 5:
-            raise ValueError(f"{coin}: only {len(closes)} candles")
-        window = closes[-5:]
+    # Completed bars = bars opened before the current 5m bucket; the in-progress bar
+    # (if present) is dropped. 2026-12-21: always use the live allMids price as the
+    # current price, so entry deviation and stop-loss are judged on the latest price
+    # rather than on a (possibly stale) candle close.
+    completed = [c for c, t in zip(closes, (int(c["t"]) for c in candles)) if t < bucket]
+    if mid is not None and mid > 0:
+        if len(completed) < 4:
+            raise ValueError(f"{coin}: only {len(completed)} completed candles")
+        window = completed[-4:] + [mid]
+        used_mid = True
     else:
-        # Illiquid perps often omit the in-progress bar; use the live mid as its close.
-        completed = closes
-        if last_open > bucket:
-            completed = closes[:-1]
-        if mid is None:
-            if len(completed) < 5:
-                raise ValueError(f"{coin}: only {len(completed)} completed candles, no mid")
-            window = completed[-5:]
-        else:
-            if len(completed) < 4:
-                raise ValueError(f"{coin}: only {len(completed)} completed candles")
-            window = completed[-4:] + [mid]
-            used_mid = True
+        # allMids unavailable: fall back to the latest candle close.
+        fallback = closes[:-1] if last_open > bucket else closes
+        if len(fallback) < 5:
+            raise ValueError(f"{coin}: only {len(fallback)} candles, no mid")
+        window = fallback[-5:]
     price = window[-1]
     ma5 = sum(window) / 5.0
     if ma5 == 0:
@@ -599,7 +598,7 @@ def main() -> int:
     deadline = time.time() + RUN_SECONDS
     log(
         f"monitor start coins={len(COINS)} cycle={TARGET_CYCLE_SEC:.0f}s "
-        f"entry=±{ENTRY_PCT}% tp=|{TP_PCT}%| sl=±8% run={RUN_SECONDS:.0f}s "
+        f"entry=±{ENTRY_PCT}% tp=|{TP_PCT}%| sl=±5% run={RUN_SECONDS:.0f}s "
         f"allow_new_entries={ALLOW_NEW_ENTRIES}"
         + ("" if ALLOW_NEW_ENTRIES else " (新規エントリー停止中、決済監視は継続)")
     )
