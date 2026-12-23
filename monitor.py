@@ -1,11 +1,23 @@
-"""Meme multi-coin 5m MA5 deviation monitor (Hyperliquid perps) - GitHub Actions version.
+"""Meme multi-coin 15m MA5 deviation monitor (Hyperliquid perps) - GitHub Actions version.
 
-Cycles through 34 perps (16 memes + 8 added + 10 added), detects MA5 deviation signals, and POSTs them
-to a routine webhook. Does not place trades itself.
+2026-12-23: switched to 15m candles, "return-into-5%" reversal-confirmation entries,
+and the top-100 Hyperliquid main perps by 24h volume (see COINS).
+
+Watches COINS, detects 15m MA5 deviation signals, and POSTs them to a routine webhook.
+Does not place trades itself.
+
+Architecture:
+  * Startup seed (once): fetch recent 15m candleSnapshot for every coin (weight 20 each,
+    paced by WeightBudget) and store the last 4 completed 15m closes plus the deviation of
+    the last completed 15m bar (used to pre-arm the reversal state).
+  * Main loop: poll allMids (weight 2) every POLL_SEC seconds; live MA5 =
+    (sum(last 4 completed 15m closes) + live mid) / 5. When the 15m bucket rolls over, the
+    last observed mid of the finished bucket becomes its close.
+  * clearinghouseState (weight 2) every CH_SYNC_SEC seconds to sync real positions.
 
 Secrets come from the environment (GitHub Actions secrets):
   WEBHOOK_URL, WEBHOOK_SECRET, HL_USER
-State is kept in memory only; positions are derived from Hyperliquid each cycle.
+State is kept in memory only; positions are derived from Hyperliquid.
 """
 
 from __future__ import annotations
@@ -29,67 +41,137 @@ RUN_SECONDS = float(os.environ.get("RUN_SECONDS", "3300"))  # ~55 min
 # time to trade/deposit) before reconciling with Hyperliquid positions again.
 PENDING_GRACE_SEC = 900
 TZ = ZoneInfo("Asia/Tokyo")
+TIMEFRAME = "15m"
 
+# Top 100 Hyperliquid main perps by 24h notional volume (metaAndAssetCtxs, isDelisted
+# excluded, maxLeverage >= 2), snapshot 2026-12-23 ~10:50 JST.
 COINS = [
-    "USELESS",
-    "CASHCAT",
-    "kFLOKI",
-    "ANIME",
-    # 2026-12-21: replaced delisted PNUT with ZEC (still 34 coins)
+    "BTC",
     "ZEC",
-    "TURBO",
-    "POPCAT",
-    "PEOPLE",
+    "ETH",
+    "HYPE",
+    "SOL",
+    "NEAR",
+    "XRP",
+    "PUMP",
+    "STRK",
+    "ONDO",
+    "INIT",
+    "XMR",
+    "WLD",
+    "ENA",
+    "LIT",
+    "VVV",
+    "TAO",
+    "DOGE",
+    "kPEPE",
+    "AAVE",
+    "UNI",
+    "ADA",
+    "BNB",
+    "ALGO",
+    "LTC",
+    "SUI",
+    "LINK",
+    "XPL",
+    "USELESS",
+    "FET",
+    "CRV",
+    "AVAX",
+    "TRUMP",
+    "XTEN",
+    "ARB",
+    "AERO",
+    "WLFI",
+    "HBAR",
+    "MEME",
+    "PONS",
+    "MON",
+    "FARTCOIN",
+    "TRX",
+    "INJ",
+    "CC",
+    "ICP",
+    "ZRO",
+    "GRASS",
+    "KAS",
+    "JUP",
+    "PAXG",
+    "BCH",
+    "MORPHO",
     "WIF",
-    "BOME",
-    "ORDI",
-    "BRETT",
-    "PENGU",
     "GRIFFAIN",
     "kBONK",
-    "FARTCOIN",
-    # added 2026-12-10 (3.0% backtest: both halves positive, PF>=1.5, n>=10, 24h vol >= 1M USD)
-    "XMR",
-    "PONS",
-    "NEAR",
-    "LIT",
-    "PUMP",
-    "ONDO",
-    "UNI",
-    "EIGEN",
-    # added 2026-12-11 (strict set +10 from expand30 backtest)
-    "TAO",
-    "UMA",
-    "JUP",
     "ETHFI",
-    "JTO",
+    "APE",
+    "FOGO",
+    "RESOLV",
+    "PURR",
+    "DOT",
+    "ATOM",
+    "GALA",
+    "APT",
+    "EIGEN",
+    "CASHCAT",
+    "KAITO",
+    "OP",
+    "XLM",
+    "GRAM",
+    "PENDLE",
+    "FIL",
+    "ASTER",
+    "SKY",
+    "RENDER",
+    "PENGU",
+    "SPX",
+    "IMX",
+    "POL",
+    "LAYER",
+    "DASH",
+    "LDO",
+    "SKR",
+    "MNT",
+    "kSHIB",
+    "W",
     "STX",
-    "MET",
-    "BIO",
+    "NIL",
+    "ZETA",
+    "RUNE",
+    "VIRTUAL",
+    "TIA",
+    "2Z",
+    "ZK",
+    "PYTH",
+    "SEI",
+    "BERA",
     "BSV",
-    "IO",
+    "AR",
 ]
 
-# ~40s full cycle so each coin is checked every 30–60s.
-# candleSnapshot weight is 20 (+1 per 60 candles); we fetch ~12 bars so weight stays 20.
-# 24 * 20 = 480 weight/cycle; at 40s that is ~720/min, under the 1200/min IP cap.
-TARGET_CYCLE_SEC = 40.0
 CANDLE_WEIGHT = 20
 MIDS_WEIGHT = 2
 CH_STATE_WEIGHT = 2
 MAX_WEIGHT_PER_MIN = 1000  # leave headroom under 1200
-INTERVAL_MS = 5 * 60 * 1000
-CANDLE_LOOKBACK = 12
+INTERVAL_MS = 15 * 60 * 1000
+CANDLE_LOOKBACK = 10  # ~10 x 15m bars requested at seed
+POLL_SEC = float(os.environ.get("POLL_SEC", "5.0"))
+CH_SYNC_SEC = 30.0
 DEBOUNCE_SEC = 60
 POST_ATTEMPTS = 4  # initial + up to 3 retries
 POST_RETRY_SLEEP = 2
-ENTRY_PCT = 3.0
+
+# Reversal-confirmation ("5% return") entry, 2026-12-23:
+#   flat: arm short when dev > +5%, arm long when dev < -5%;
+#   armed_short fires open_short when +1% < dev <= +5% (returned toward MA);
+#   armed_long  fires open_long  when -5% <= dev < -1%;
+#   armed_short with dev <= +1% (or armed_long with dev >= -1%) -> cancel (already in TP zone).
+ENTRY_ARM_PCT = 5.0
+ENTRY_MAX_PCT = 5.0
 TP_PCT = 1.0
-# Stop loss tightened 8% -> 5% (2026-12-21, approved by deki after 55-trade loss analysis).
+# Stop loss 5% (2026-12-21, approved by deki after 55-trade loss analysis).
 SL_LONG_MULT = 0.95
 SL_SHORT_MULT = 1.05
-# Entry gate (2026-12-12): new entries resumed (2x isolated leverage in routine).
-# Set env ALLOW_NEW_ENTRIES=false to pause new entries while keeping exit monitoring active.
+# Entry gate: set env ALLOW_NEW_ENTRIES=false to pause new entries while keeping exits active.
 ALLOW_NEW_ENTRIES = os.environ.get("ALLOW_NEW_ENTRIES", "true").strip().lower() in ("1", "true", "yes", "on")
 ENTRY_SIGNALS = ("open_long", "open_short")
 # Long-only markets (2026-12-14): skip open_short new entries for these coins.
@@ -140,7 +222,22 @@ WEIGHT = WeightBudget()
 
 
 def default_coin_state() -> dict:
-    return {"position": "flat", "last_post_ts": None, "entry_price": None, "pending_until": 0.0}
+    return {
+        "position": "flat",
+        "last_post_ts": None,
+        "entry_price": None,
+        "pending_until": 0.0,
+        # market data
+        "closes": [],          # completed 15m closes, oldest -> newest (last 5 kept)
+        "bucket": None,        # 15m bucket (open ms) that closes refer to as "current"
+        "last_mid": None,      # last mid observed (used as close when the bucket rolls)
+        "prev_dev": None,      # deviation of the last completed 15m bar
+        "seeded": False,
+        # reversal-confirmation state
+        "armed_short": False,
+        "armed_long": False,
+        "armed_peak_dev": None,
+    }
 
 
 def _parse_entry(value: object) -> float | None:
@@ -157,10 +254,6 @@ def _parse_entry(value: object) -> float | None:
 
 def new_state() -> dict:
     return {"coins": {c: default_coin_state() for c in COINS}}
-
-
-def save_state(state: dict) -> None:
-    """State is in-memory only on Actions (no-op, kept for call-site parity)."""
 
 
 def hl_post(payload: dict, weight: int, timeout: int = FETCH_TIMEOUT) -> object:
@@ -251,51 +344,167 @@ def current_bucket_ms(now_ms: int | None = None) -> int:
     return (now_ms // INTERVAL_MS) * INTERVAL_MS
 
 
-def fetch_snapshot(coin: str, mid: float | None) -> tuple[float, float, float, bool]:
-    """Return (price, ma5, dev_pct, used_mid_fallback)."""
-    now_ms = int(time.time() * 1000)
-    start_ms = now_ms - CANDLE_LOOKBACK * INTERVAL_MS
+def fetch_completed_closes(coin: str, bucket: int, now_ms: int) -> list[tuple[int, float]]:
+    """Completed 15m bars (open time, close) that opened before the given bucket, oldest first."""
+    start_ms = bucket - CANDLE_LOOKBACK * INTERVAL_MS
     data = hl_post(
         {
             "type": "candleSnapshot",
-            "req": {
-                "coin": coin,
-                "interval": "5m",
-                "startTime": start_ms,
-                "endTime": now_ms,
-            },
+            "req": {"coin": coin, "interval": TIMEFRAME, "startTime": start_ms, "endTime": now_ms},
         },
         weight=CANDLE_WEIGHT,
     )
     if not isinstance(data, list) or not data:
         raise ValueError(f"{coin}: empty candleSnapshot")
-    candles = sorted(data, key=lambda c: int(c["t"]))
-    bucket = current_bucket_ms(now_ms)
-    last_open = int(candles[-1]["t"])
-    used_mid = False
-    closes = [float(c["c"]) for c in candles]
-    # Completed bars = bars opened before the current 5m bucket; the in-progress bar
-    # (if present) is dropped. 2026-12-21: always use the live allMids price as the
-    # current price, so entry deviation and stop-loss are judged on the latest price
-    # rather than on a (possibly stale) candle close.
-    completed = [c for c, t in zip(closes, (int(c["t"]) for c in candles)) if t < bucket]
-    if mid is not None and mid > 0:
-        if len(completed) < 4:
-            raise ValueError(f"{coin}: only {len(completed)} completed candles")
-        window = completed[-4:] + [mid]
-        used_mid = True
+    rows = sorted(((int(c["t"]), float(c["c"])) for c in data), key=lambda r: r[0])
+    return [r for r in rows if r[0] < bucket]
+
+
+def bar_deviation(closes5: list[float]) -> float | None:
+    """Deviation (%) of the last close vs the MA5 of the 5 closes ending there."""
+    if len(closes5) < 5:
+        return None
+    w = closes5[-5:]
+    ma = sum(w) / 5.0
+    if ma == 0:
+        return None
+    return (w[-1] - ma) / ma * 100.0
+
+
+def disarm(cs: dict) -> None:
+    cs["armed_short"] = False
+    cs["armed_long"] = False
+    cs["armed_peak_dev"] = None
+
+
+def arm_from_prev_dev(coin: str, cs: dict) -> None:
+    """Pre-arm from the last completed bar so setups formed before a restart aren't lost."""
+    disarm(cs)
+    pd = cs.get("prev_dev")
+    if pd is None or cs["position"] != "flat":
+        return
+    if pd > ENTRY_ARM_PCT:
+        cs["armed_short"] = True
+        cs["armed_peak_dev"] = pd
+        log(f"seed arm coin={coin} armed_short prev_dev={pd:.4f}")
+    elif pd < -ENTRY_ARM_PCT:
+        cs["armed_long"] = True
+        cs["armed_peak_dev"] = pd
+        log(f"seed arm coin={coin} armed_long prev_dev={pd:.4f}")
+
+
+def disarm_if_already_returned(coin: str, cs: dict, mid: float | None) -> None:
+    """After (re)seeding: if price already came back into the TP zone, the setup is gone."""
+    if mid is None or mid <= 0 or not (cs["armed_short"] or cs["armed_long"]):
+        return
+    try:
+        _, dev = live_ma(cs, mid)
+    except ValueError:
+        return
+    if cs["armed_short"] and dev <= TP_PCT:
+        log(f"seed armed cancel coin={coin} armed_short live_dev={dev:.4f}")
+        disarm(cs)
+    elif cs["armed_long"] and dev >= -TP_PCT:
+        log(f"seed armed cancel coin={coin} armed_long live_dev={dev:.4f}")
+        disarm(cs)
+
+
+def load_closes(coin: str, cs: dict, bucket: int) -> None:
+    now_ms = int(time.time() * 1000)
+    b = current_bucket_ms(now_ms)
+    done = fetch_completed_closes(coin, b, now_ms)
+    if len(done) < 4:
+        raise ValueError(f"{coin}: only {len(done)} completed 15m candles")
+    closes = [c for _, c in done]
+    cs["closes"] = closes[-5:]
+    cs["bucket"] = b
+    cs["prev_dev"] = bar_deviation(closes)
+    cs["seeded"] = True
+
+
+def seed_all(state: dict) -> tuple[int, float]:
+    t0 = time.time()
+    errors = 0
+    for coin in COINS:
+        try:
+            load_closes(coin, state["coins"][coin], current_bucket_ms())
+        except Exception as e:
+            errors += 1
+            log(f"seed error coin={coin} {type(e).__name__}: {e}")
+    # Bars may have closed while seeding (seed takes ~2 min). Catch up from candles.
+    errors += refresh_rolled_buckets(state, rearm=False)
+    mids: dict[str, float] = {}
+    try:
+        mids = fetch_all_mids()
+    except Exception as e:
+        errors += 1
+        log(f"seed allMids error {type(e).__name__}: {e}")
+    for coin in COINS:
+        cs = state["coins"][coin]
+        if not cs["seeded"]:
+            continue
+        arm_from_prev_dev(coin, cs)
+        disarm_if_already_returned(coin, cs, mids.get(coin))
+    seeded = sum(1 for c in COINS if state["coins"][c]["seeded"])
+    elapsed = time.time() - t0
+    armed_s = [c for c in COINS if state["coins"][c]["armed_short"]]
+    armed_l = [c for c in COINS if state["coins"][c]["armed_long"]]
+    log(
+        f"seed done coins={seeded}/{len(COINS)} errors={errors} elapsed={elapsed:.1f}s "
+        f"armed_short={armed_s} armed_long={armed_l}"
+    )
+    return errors, elapsed
+
+
+def refresh_rolled_buckets(state: dict, rearm: bool = True) -> int:
+    """For unseeded coins or coins whose 15m bucket changed unseen, reload closes from candles."""
+    errors = 0
+    bucket = current_bucket_ms()
+    for coin in COINS:
+        cs = state["coins"][coin]
+        if cs["bucket"] == bucket and cs["seeded"]:
+            continue
+        was_seeded = cs["seeded"]
+        try:
+            load_closes(coin, cs, bucket)
+            cs["last_mid"] = None
+            log(
+                f"{'bucket refresh' if was_seeded else 'seed retry'} coin={coin} "
+                f"closes={[fmt_px(x) for x in cs['closes'][-4:]]}"
+            )
+            if rearm and not was_seeded:
+                arm_from_prev_dev(coin, cs)
+        except Exception as e:
+            errors += 1
+            log(f"bucket refresh error coin={coin} {type(e).__name__}: {e}")
+    return errors
+
+
+def roll_bucket(coin: str, cs: dict, bucket: int) -> None:
+    """15m bucket changed: the previous bucket's last observed mid becomes its close."""
+    if (
+        cs["last_mid"] is not None
+        and cs["last_mid"] > 0
+        and cs["bucket"] is not None
+        and bucket - cs["bucket"] == INTERVAL_MS
+    ):
+        cs["closes"] = (cs["closes"] + [cs["last_mid"]])[-5:]
+        cs["prev_dev"] = bar_deviation(cs["closes"])
+        cs["bucket"] = bucket
+        pd = cs["prev_dev"]
+        log(f"bucket roll coin={coin} close={fmt_px(cs['last_mid'])} prev_dev={'-' if pd is None else f'{pd:.4f}'}")
     else:
-        # allMids unavailable: fall back to the latest candle close.
-        fallback = closes[:-1] if last_open > bucket else closes
-        if len(fallback) < 5:
-            raise ValueError(f"{coin}: only {len(fallback)} candles, no mid")
-        window = fallback[-5:]
-    price = window[-1]
-    ma5 = sum(window) / 5.0
+        cs["bucket"] = None  # unseen bucket(s) -> reload exact closes from candles
+
+
+def live_ma(cs: dict, mid: float) -> tuple[float, float]:
+    closes = cs["closes"][-4:]
+    if len(closes) < 4:
+        raise ValueError("fewer than 4 completed closes")
+    ma5 = (sum(closes) + mid) / 5.0
     if ma5 == 0:
-        raise ValueError(f"{coin}: MA5 is 0")
-    dev_pct = (price - ma5) / ma5 * 100.0
-    return price, ma5, dev_pct, used_mid
+        raise ValueError("MA5 is 0")
+    return ma5, (mid - ma5) / ma5 * 100.0
 
 
 def resolve_entry(coin: str, position: str, state_entry: float | None, hl_entries: dict) -> float | None:
@@ -305,13 +514,7 @@ def resolve_entry(coin: str, position: str, state_entry: float | None, hl_entrie
     return state_entry
 
 
-def decide(position: str, dev_pct: float, price: float, entry_price: float | None) -> str | None:
-    if position == "flat":
-        if dev_pct >= ENTRY_PCT:
-            return "open_short"
-        if dev_pct <= -ENTRY_PCT:
-            return "open_long"
-        return None
+def decide_exit(position: str, dev_pct: float, price: float, entry_price: float | None) -> str | None:
     if position == "short":
         if entry_price is not None and price >= entry_price * SL_SHORT_MULT:
             return "close_sl"
@@ -325,6 +528,47 @@ def decide(position: str, dev_pct: float, price: float, entry_price: float | Non
             return "close_tp"
         return None
     return None
+
+
+def update_armed_and_entry(coin: str, cs: dict, dev_pct: float) -> tuple[str | None, float | None]:
+    """Reversal-confirmation state machine for a flat coin.
+
+    Returns (signal, armed_peak_dev_at_trigger). Mutates armed_* in cs.
+    """
+    # 1) cancel armed setups that ran all the way back into the TP zone
+    if cs["armed_short"] and dev_pct <= TP_PCT:
+        log(f"armed cancel coin={coin} armed_short dev={dev_pct:.4f} (<= +{TP_PCT}%)")
+        disarm(cs)
+    elif cs["armed_long"] and dev_pct >= -TP_PCT:
+        log(f"armed cancel coin={coin} armed_long dev={dev_pct:.4f} (>= -{TP_PCT}%)")
+        disarm(cs)
+    # 2) (re)arm on fresh extremes
+    if dev_pct > ENTRY_ARM_PCT:
+        if not cs["armed_short"]:
+            log(f"armed coin={coin} armed_short dev={dev_pct:.4f}")
+        cs["armed_short"] = True
+        cs["armed_long"] = False
+        peak = cs["armed_peak_dev"]
+        cs["armed_peak_dev"] = dev_pct if peak is None else max(peak, dev_pct)
+        return None, None
+    if dev_pct < -ENTRY_ARM_PCT:
+        if not cs["armed_long"]:
+            log(f"armed coin={coin} armed_long dev={dev_pct:.4f}")
+        cs["armed_long"] = True
+        cs["armed_short"] = False
+        peak = cs["armed_peak_dev"]
+        cs["armed_peak_dev"] = dev_pct if peak is None else min(peak, dev_pct)
+        return None, None
+    # 3) return into the entry zone
+    if cs["armed_short"] and TP_PCT < dev_pct <= ENTRY_MAX_PCT:
+        peak = cs["armed_peak_dev"]
+        disarm(cs)
+        return "open_short", peak
+    if cs["armed_long"] and -ENTRY_MAX_PCT <= dev_pct < -TP_PCT:
+        peak = cs["armed_peak_dev"]
+        disarm(cs)
+        return "open_long", peak
+    return None, None
 
 
 def next_position(signal: str) -> str:
@@ -398,6 +642,7 @@ def apply_signal(
     ma5: float,
     dev_pct: float,
     dry_run: bool,
+    armed_peak_dev: float | None = None,
 ) -> dict:
     payload = {
         "coin": coin,
@@ -406,83 +651,74 @@ def apply_signal(
         "ma5": ma5,
         "dev_pct": dev_pct,
         "ts": now_iso(),
+        "timeframe": TIMEFRAME,
+        "armed_peak_dev": armed_peak_dev,
     }
+    peak_tag = "" if armed_peak_dev is None else f" armed_peak_dev={armed_peak_dev:.4f}"
     log(
         f"SIGNAL coin={coin} {signal} price={fmt_px(price)} ma5={fmt_px(ma5)} "
-        f"dev={dev_pct:.4f}" + (" dry-run" if dry_run else "")
+        f"dev={dev_pct:.4f}{peak_tag}" + (" dry-run" if dry_run else "")
     )
     if dry_run:
+        state.setdefault("dry_signals", []).append(payload)
         return state
     status = post_signal(secret, payload)
-    state = json.loads(json.dumps(state))  # shallow-safe copy
     coin_state = state["coins"][coin]
     coin_state["last_post_ts"] = now_iso()
     if 200 <= status < 300:
         pos = next_position(signal)
         coin_state["position"] = pos
         coin_state["pending_until"] = time.time() + PENDING_GRACE_SEC
-        if pos in ("long", "short"):
-            coin_state["entry_price"] = price
-        else:
-            coin_state["entry_price"] = None
-        save_state(state)
+        coin_state["entry_price"] = price if pos in ("long", "short") else None
+        disarm(coin_state)
         log(
             f"state {coin} -> {pos}"
             + (f" entry={fmt_px(price)}" if pos in ("long", "short") else "")
         )
     else:
-        save_state(state)
         log(f"state {coin} unchanged (POST did not succeed)")
     return state
 
 
-def maybe_store_hl_entry(state: dict, coin: str, entry: float | None, source: str) -> dict:
-    if entry is None:
-        return state
-    current = _parse_entry(state["coins"][coin].get("entry_price"))
-    if current is not None and abs(current - entry) / max(abs(entry), 1e-12) < 1e-9:
-        return state
-    state = json.loads(json.dumps(state))
-    state["coins"][coin]["entry_price"] = entry
-    save_state(state)
-    if current is None:
-        log(f"entry {coin} set from {source} {fmt_px(entry)}")
-    else:
-        log(f"entry {coin} updated from {source} {fmt_px(current)} -> {fmt_px(entry)}")
-    return state
-
-
-def check_coin(
+def evaluate_coin(
     state: dict,
     coin: str,
-    mid: float | None,
+    mid: float,
     hl_entries: dict,
     secret: str | None,
     dry_run: bool,
     print_row: bool,
+    bucket: int,
 ) -> dict:
-    price, ma5, dev_pct, used_mid = fetch_snapshot(coin, mid)
-    pos = state["coins"][coin]["position"]
-    state_entry = _parse_entry(state["coins"][coin].get("entry_price"))
+    cs = state["coins"][coin]
+    if not cs["seeded"]:
+        return state
+    ma5, dev_pct = live_ma(cs, mid)
+    cs["last_mid"] = mid
+    price = mid
+    pos = cs["position"]
+    state_entry = _parse_entry(cs.get("entry_price"))
     entry = resolve_entry(coin, pos, state_entry, hl_entries)
     if entry is not None and entry != state_entry and pos in ("long", "short"):
-        src = "hl" if hl_entries.get(coin) and hl_entries[coin].get("side") == pos else "state"
-        if src == "hl":
-            state = maybe_store_hl_entry(state, coin, entry, "hl")
-    mid_tag = " mid-fallback" if used_mid else ""
-    entry_tag = f" entry={fmt_px(entry)}" if entry is not None else ""
-    log(
-        f"check coin={coin} price={fmt_px(price)} ma5={fmt_px(ma5)} "
-        f"dev={dev_pct:.4f} pos={pos}{entry_tag}{mid_tag}"
-    )
-    signal = decide(pos, dev_pct, price, entry)
+        cs["entry_price"] = entry
+
+    armed_peak: float | None = None
+    if pos == "flat":
+        signal, armed_peak = update_armed_and_entry(coin, cs, dev_pct)
+    else:
+        if cs["armed_short"] or cs["armed_long"]:
+            disarm(cs)
+        signal = decide_exit(pos, dev_pct, price, entry)
+
     if print_row:
         sig = signal or ""
-        flag = " mid*" if used_mid else ""
         entry_col = fmt_px(entry) if entry is not None else "-"
+        arm = "S" if cs["armed_short"] else ("L" if cs["armed_long"] else "-")
+        pd = cs["prev_dev"]
+        pd_s = "-" if pd is None else f"{pd:.4f}"
         print(
             f"{coin:<10} {fmt_px(price):>16} {fmt_px(ma5):>16} "
-            f"{dev_pct:>8.4f}  {pos:<6} {entry_col:>12} {sig}{flag}"
+            f"{dev_pct:>8.4f}  {pd_s:>8}  {pos:<6} {arm:<3} {entry_col:>12} {sig}"
         )
     if not signal:
         return state
@@ -491,34 +727,26 @@ def check_coin(
             f"entry gate closed: skip coin={coin} signal={signal} "
             f"dev={dev_pct:.4f} (allow_new_entries=False, exits still monitored)"
         )
-        if print_row:
-            print(f"{'':<10} -> entry gate closed, {signal} not sent")
         return state
     if signal == "open_short" and coin in LONG_ONLY_COINS:
         log(
             f"long-only filter: skip coin={coin} signal={signal} "
             f"dev={dev_pct:.4f} (long-only market)"
         )
-        if print_row:
-            print(f"{'':<10} -> long-only filter, {signal} not sent")
         return state
-    if in_debounce(state["coins"][coin]) and not dry_run:
+    if in_debounce(cs) and not dry_run:
         log(f"debounce skip coin={coin} signal={signal}")
         return state
     if secret is None and not dry_run:
         raise RuntimeError("missing webhook secret")
-    return apply_signal(state, coin, secret or "", signal, price, ma5, dev_pct, dry_run)
-
-
-def pace_cycle(cycle_start: float, index: int, n: int) -> None:
-    expected = (index + 1) * (TARGET_CYCLE_SEC / n)
-    elapsed = time.time() - cycle_start
-    if expected > elapsed:
-        time.sleep(expected - elapsed)
+    return apply_signal(state, coin, secret or "", signal, price, ma5, dev_pct, dry_run, armed_peak)
 
 
 def reconcile_with_hl(state: dict, hl_entries: dict) -> dict:
-    """Derive in-position state from Hyperliquid unless we just POSTed a signal for the coin."""
+    """Derive in-position state from Hyperliquid unless we just POSTed a signal for the coin.
+
+    Positions on coins outside COINS are logged when the set changes and left alone.
+    """
     now = time.time()
     for coin in COINS:
         cs = state["coins"][coin]
@@ -529,52 +757,80 @@ def reconcile_with_hl(state: dict, hl_entries: dict) -> dict:
         if pos != cs["position"]:
             log(f"reconcile coin={coin} {cs['position']} -> {pos} (from Hyperliquid)")
             cs["position"] = pos
+            if pos != "flat":
+                disarm(cs)
         cs["entry_price"] = hl["entry_px"] if hl else None
+    outside = sorted(c for c in hl_entries if c not in state["coins"])
+    if outside != state.get("outside_positions"):
+        state["outside_positions"] = outside
+        if outside:
+            log(f"positions outside COINS (not monitored): {outside}")
     return state
 
 
-def run_cycle(state: dict, secret: str | None, dry_run: bool, print_table: bool, paced: bool) -> dict:
-    n = len(COINS)
-    cycle_start = time.time()
-    mids: dict[str, float] = {}
-    hl_entries: dict[str, dict] = {}
-    try:
-        mids = fetch_all_mids()
-    except Exception as e:
-        log(f"allMids error {type(e).__name__}: {e}")
-    hl_ok = False
+def sync_positions(state: dict) -> bool:
     try:
         hl_entries = fetch_hl_entries()
-        hl_ok = True
     except Exception as e:
         log(f"clearinghouseState error {type(e).__name__}: {e}")
-    if hl_ok:
-        state = reconcile_with_hl(state, hl_entries)
+        return False
+    state["hl_entries"] = hl_entries
+    reconcile_with_hl(state, hl_entries)
+    state["last_ch_sync"] = time.time()
+    return True
+
+
+def poll_once(state: dict, secret: str | None, dry_run: bool, print_table: bool) -> dict:
+    """One allMids poll over all coins. Counters go to state['_last_poll']."""
+    stats = {"errors": 0, "mids_ok": False, "missing": []}
+    try:
+        mids = fetch_all_mids()
+        stats["mids_ok"] = True
+    except Exception as e:
+        stats["errors"] += 1
+        log(f"allMids error {type(e).__name__}: {e}")
+        mids = {}
+    if time.time() - float(state.get("last_ch_sync") or 0.0) >= CH_SYNC_SEC or "hl_entries" not in state:
+        if not sync_positions(state):
+            stats["errors"] += 1
+    hl_entries = state.get("hl_entries") or {}
+    if not mids:
+        state["_last_poll"] = stats
+        return state
+    bucket = current_bucket_ms()
+    # roll buckets first (cheap), then reload from candles anything unseeded / unseen
+    for coin in COINS:
+        cs = state["coins"][coin]
+        if cs["seeded"] and cs["bucket"] is not None and cs["bucket"] != bucket:
+            roll_bucket(coin, cs, bucket)
+    if any((not state["coins"][c]["seeded"]) or state["coins"][c]["bucket"] != bucket for c in COINS):
+        stats["errors"] += refresh_rolled_buckets(state)
     if print_table:
         print(
-            f"{'coin':<10} {'price':>16} {'ma5':>16} {'dev_pct':>8}  "
-            f"{'pos':<6} {'entry':>12} signal"
+            f"{'coin':<10} {'price':>16} {'ma5':>16} {'dev_pct':>8}  {'prev_dev':>8}  "
+            f"{'pos':<6} {'arm':<3} {'entry':>12} signal"
         )
-    for i, coin in enumerate(COINS):
+    for coin in COINS:
+        mid = mids.get(coin)
+        if mid is None or mid <= 0:
+            stats["missing"].append(coin)
+            continue
         try:
-            state = check_coin(
-                state, coin, mids.get(coin), hl_entries, secret, dry_run, print_table
-            )
+            state = evaluate_coin(state, coin, mid, hl_entries, secret, dry_run, print_table, bucket)
         except Exception as e:
-            log(f"error coin={coin} {type(e).__name__}: {e}")
-            if print_table:
-                print(f"{coin:<10} {'ERROR':>16} {type(e).__name__}: {e}")
-        if paced:
-            pace_cycle(cycle_start, i, n)
-    elapsed = time.time() - cycle_start
-    log(f"cycle done elapsed={elapsed:.1f}s interval_per_coin~{elapsed / n:.2f}s")
+            stats["errors"] += 1
+            log(f"coin error coin={coin} {type(e).__name__}: {e}")
+    if stats["missing"]:
+        log(f"no mid for coins: {stats['missing']}")
+    state["_last_poll"] = stats
     return state
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Meme multi-coin MA5 deviation monitor")
-    parser.add_argument("--once", action="store_true", help="run a single cycle over all coins and exit")
+    parser = argparse.ArgumentParser(description="Meme multi-coin 15m MA5 deviation monitor")
+    parser.add_argument("--once", action="store_true", help="seed, run a single allMids poll over all coins and exit")
     parser.add_argument("--dry-run", action="store_true", help="compute and print, do not POST")
+    parser.add_argument("--polls", type=int, default=1, help="with --once: number of polls to run (default 1)")
     args = parser.parse_args()
 
     missing = [n for n, v in (("WEBHOOK_URL", WEBHOOK_URL), ("HL_USER", HL_USER)) if not v]
@@ -586,29 +842,49 @@ def main() -> int:
         return 1
 
     state = new_state()
-
     log(
-        f"monitor init allow_new_entries={ALLOW_NEW_ENTRIES}"
+        f"monitor init timeframe={TIMEFRAME} coins={len(COINS)} allow_new_entries={ALLOW_NEW_ENTRIES}"
         + ("" if ALLOW_NEW_ENTRIES else " (新規エントリー停止中、決済監視は継続)")
     )
+    sync_positions(state)
+    seed_errors, seed_elapsed = seed_all(state)
 
     if args.once:
-        run_cycle(state, secret, args.dry_run, print_table=True, paced=False)
+        total_errors = seed_errors
+        n = max(1, args.polls)
+        for i in range(n):
+            if i:
+                time.sleep(POLL_SEC)
+            state = poll_once(state, secret, args.dry_run, print_table=True)
+            total_errors += state["_last_poll"]["errors"]
+        log(
+            f"once done polls={n} seed_errors={seed_errors} seed_elapsed={seed_elapsed:.1f}s "
+            f"total_errors={total_errors} dry_signals={len(state.get('dry_signals', []))}"
+        )
         return 0
 
     deadline = time.time() + RUN_SECONDS
     log(
-        f"monitor start coins={len(COINS)} cycle={TARGET_CYCLE_SEC:.0f}s "
-        f"entry=±{ENTRY_PCT}% tp=|{TP_PCT}%| sl=±5% run={RUN_SECONDS:.0f}s "
+        f"monitor start coins={len(COINS)} tf={TIMEFRAME} poll={POLL_SEC:.0f}s "
+        f"arm=±{ENTRY_ARM_PCT}% entry_return<=±{ENTRY_MAX_PCT}% tp=|{TP_PCT}%| sl=±5% run={RUN_SECONDS:.0f}s "
         f"allow_new_entries={ALLOW_NEW_ENTRIES}"
         + ("" if ALLOW_NEW_ENTRIES else " (新規エントリー停止中、決済監視は継続)")
     )
+    polls = 0
     while time.time() < deadline:
+        t0 = time.time()
         try:
-            state = run_cycle(state, secret, dry_run=args.dry_run, print_table=False, paced=True)
+            state = poll_once(state, secret, args.dry_run, print_table=False)
+            polls += 1
+            if polls % 60 == 0:
+                armed = sum(1 for c in COINS if state["coins"][c]["armed_short"] or state["coins"][c]["armed_long"])
+                held = [f"{c}:{state['coins'][c]['position']}" for c in COINS if state["coins"][c]["position"] != "flat"]
+                log(f"heartbeat polls={polls} armed={armed} positions={held} last_errors={state['_last_poll']['errors']}")
         except Exception as e:
-            log(f"cycle error {type(e).__name__}: {e}")
-            time.sleep(5)
+            log(f"poll error {type(e).__name__}: {e}")
+        sleep_for = POLL_SEC - (time.time() - t0)
+        if sleep_for > 0:
+            time.sleep(min(sleep_for, max(0.0, deadline - time.time())))
     log("monitor run finished (deadline reached), exiting for next run")
     return 0
 

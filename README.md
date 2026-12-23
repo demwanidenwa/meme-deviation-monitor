@@ -1,13 +1,33 @@
 # meme-deviation-monitor
 
-Hyperliquid の34銘柄（ミーム15銘柄＋ZEC［2026-12-21に上場廃止のPNUTと入れ替え］＋XMR/PONS/NEAR/LIT/PUMP/ONDO/UNI/EIGEN＋TAO/UMA/JUP/ETHFI/JTO/STX/MET/BIO/BSV/IO）について、5分足MA5からの乖離率を監視し、
-条件を満たしたらシグナルをWebhookへ送るだけのモニターです（売買は行いません）。
+Hyperliquid のメインPerpsのうち24時間出来高上位100銘柄（monitor.py の COINS 参照。2026-12-23時点のスナップショット）について、
+**15分足MA5** からの乖離率を監視し、条件を満たしたらシグナルをWebhookへ送るだけのモニターです（売買は行いません）。
 
-- エントリー: 乖離率 ±3.0% 以上（逆張り）／利確: ±1.0% 以内／損切り: 約定価格から5%（2026-12-21に8%から変更）
-- GitHub Actions で動作。`monitor.yml` は15分ごとに起動し、1回あたり約55分ループ（40秒周期）して終了します。`concurrency` で次の実行が待機するため、ほぼ連続で動きます。
-- ポジション状態はHyperliquidから毎周期読み取ります（状態ファイルなし）。
-- `keepalive.yml` が月1回空コミットを作り、60日無活動によるスケジュール停止を防ぎます。
+## ルール（2026-12-23〜：15分足・5%戻り確認型）
+
+- ライブMA5 = (直近4本の確定15分足終値 + 現在値 allMids) / 5、乖離率 dev = (現在値 - MA5) / MA5 × 100
+- エントリー（反転確認型・ノーポジ時）
+  - dev > +5% でショート準備（armed_short）、dev < -5% でロング準備（armed_long）
+  - armed_short の状態で +1% < dev <= +5% に戻ったら open_short
+  - armed_long の状態で -5% <= dev < -1% に戻ったら open_long
+  - armed のまま ±1% 以内（利確圏）まで一気に戻ったらエントリーせず armed を解除
+  - PONS はロングのみ（open_short はスキップ）
+- 利確: |dev| <= 1.0% で close_tp ／ 損切り: 約定価格から5%逆行で close_sl
+- 起動時に直前の確定15分足の乖離が ±5% 超なら armed を初期セット（ジョブ切替直後の取りこぼし防止）
+
+## 動作
+
+- 起動時に100銘柄の直近15分足を candleSnapshot で取得（約3分、WeightBudget で API 制限内に制御）。
+- 以降は allMids を5秒おきに取得して全銘柄を判定。15分足の切り替わり時は直前の最終 mid を確定終値として採用。
+- clearinghouseState を30秒おきに取得して実建玉と同期。
+- GitHub Actions で動作。1回あたり約55分ループして終了し、開始直後に次の1本を workflow_dispatch で待機列に入れる。
+- ポジション状態はHyperliquidから読み取ります（状態ファイルなし）。
 - Python標準ライブラリのみ。
+
+## Webhook ペイロード
+
+`{"coin", "signal", "price", "ma5", "dev_pct", "ts", "timeframe": "15m", "armed_peak_dev"}`
+（armed_peak_dev は戻り確認エントリー時のピーク乖離率、それ以外は null）
 
 ## 設定（Repository secrets）
 
@@ -23,4 +43,5 @@ Hyperliquid の34銘柄（ミーム15銘柄＋ZEC［2026-12-21に上場廃止の
 
 ```
 HL_USER=0x... WEBHOOK_URL=dummy python3 monitor.py --once --dry-run
+python3 test_reversal.py
 ```
