@@ -2,6 +2,7 @@
 
 2026-12-23: switched to 15m candles, "return-into-5%" reversal-confirmation entries,
 and the top-100 Hyperliquid main perps by 24h volume (see COINS).
+2026-12-25: expanded to 120 coins (appended 20 more active main perps with 24h volume >= $100k).
 
 Watches COINS, detects 15m MA5 deviation signals, and POSTs them to a routine webhook.
 Does not place trades itself.
@@ -43,8 +44,10 @@ PENDING_GRACE_SEC = 900
 TZ = ZoneInfo("Asia/Tokyo")
 TIMEFRAME = "15m"
 
-# Top 100 Hyperliquid main perps by 24h notional volume (metaAndAssetCtxs, isDelisted
-# excluded, maxLeverage >= 2), snapshot 2026-12-23 ~10:50 JST.
+# Hyperliquid main perps (metaAndAssetCtxs, isDelisted excluded).
+# First 100: top-100 by 24h notional volume (maxLeverage >= 2), snapshot 2026-12-23 ~10:50 JST.
+# 2026-12-25 ~03:48 JST: kept those 100 and appended the 20 highest-volume additional active
+# main perps with 24h volume >= $100,000 (all maxLeverage >= 3) -> 120 coins.
 COINS = [
     "BTC",
     "ZEC",
@@ -146,6 +149,27 @@ COINS = [
     "BERA",
     "BSV",
     "AR",
+    # added 2026-12-25 (snapshot ~03:48 JST), highest 24h volume first
+    "BABY",
+    "NOT",
+    "MET",
+    "BLUR",
+    "CHIP",
+    "JTO",
+    "SYRUP",
+    "BIO",
+    "SAGA",
+    "ZORA",
+    "TNSR",
+    "0G",
+    "ETC",
+    "MEGA",
+    "CAKE",
+    "MELANIA",
+    "USUAL",
+    "COMP",
+    "SUSHI",
+    "MINA",
 ]
 
 CANDLE_WEIGHT = 20

@@ -1,6 +1,6 @@
 # meme-deviation-monitor
 
-Hyperliquid のメインPerpsのうち24時間出来高上位100銘柄（monitor.py の COINS 参照。2026-12-23時点のスナップショット）について、
+Hyperliquid のメインPerps 120銘柄（monitor.py の COINS 参照。2026-12-23時点の24時間出来高上位100銘柄に、2026-12-25 03:48 JST時点で24時間出来高 $100,000 以上の追加銘柄を出来高上位から20銘柄追加）について、
 **15分足MA5** からの乖離率を監視し、条件を満たしたらシグナルをWebhookへ送るだけのモニターです（売買は行いません）。
 
 ## ルール（2026-12-23〜：15分足・5%戻り確認型）
@@ -17,7 +17,7 @@ Hyperliquid のメインPerpsのうち24時間出来高上位100銘柄（monitor
 
 ## 動作
 
-- 起動時に100銘柄の直近15分足を candleSnapshot で取得（約3分、WeightBudget で API 制限内に制御）。
+- 起動時に120銘柄の直近15分足を candleSnapshot で取得（約3分、WeightBudget で API 制限内に制御）。
 - 以降は allMids を5秒おきに取得して全銘柄を判定。15分足の切り替わり時は直前の最終 mid を確定終値として採用。
 - clearinghouseState を30秒おきに取得して実建玉と同期。
 - GitHub Actions で動作。1回あたり約55分ループして終了し、開始直後に次の1本を workflow_dispatch で待機列に入れる。

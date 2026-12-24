@@ -184,8 +184,8 @@ class Reversal(unittest.TestCase):
         self.assertTrue(cs["armed_long"])
 
     def test_coins(self):
-        self.assertEqual(len(m.COINS), 100)
-        self.assertEqual(len(set(m.COINS)), 100)
+        self.assertEqual(len(m.COINS), 120)
+        self.assertEqual(len(set(m.COINS)), 120)
         self.assertEqual(m.INTERVAL_MS, 900000)
         self.assertEqual((m.SL_LONG_MULT, m.SL_SHORT_MULT), (0.95, 1.05))
 
