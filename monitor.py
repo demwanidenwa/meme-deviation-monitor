@@ -766,24 +766,224 @@ def evaluate_coin(
     return apply_signal(state, coin, secret or "", signal, price, ma5, dev_pct, dry_run, armed_peak)
 
 
-def reconcile_with_hl(state: dict, hl_entries: dict) -> dict:
+def _parse_iso_ms(value: object) -> int | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=TZ)
+    return int(dt.timestamp() * 1000)
+
+
+def fetch_stop_sl_closes(lookback_min: float = 90.0) -> list[dict]:
+    """Recent reduce-only Stop Market close fills for this account."""
+    if not HL_USER:
+        return []
+    since = int((time.time() - lookback_min * 60) * 1000)
+    fills = hl_post({"type": "userFills", "user": HL_USER}, weight=20)
+    hist = hl_post({"type": "historicalOrders", "user": HL_USER}, weight=20)
+    if not isinstance(fills, list) or not isinstance(hist, list):
+        return []
+    stop_oids: set[int] = set()
+    for item in hist:
+        if not isinstance(item, dict):
+            continue
+        order = item.get("order") or {}
+        if str(order.get("orderType") or "") != "Stop Market":
+            continue
+        if not order.get("reduceOnly"):
+            continue
+        if item.get("status") != "filled":
+            continue
+        try:
+            stop_oids.add(int(order["oid"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    grouped: dict[int, dict] = {}
+    for fill in fills:
+        if not isinstance(fill, dict):
+            continue
+        try:
+            oid = int(fill.get("oid") or 0)
+            ts = int(fill.get("time") or 0)
+        except (TypeError, ValueError):
+            continue
+        if oid not in stop_oids or ts < since:
+            continue
+        direction = str(fill.get("dir") or "")
+        if not direction.startswith("Close"):
+            continue
+        coin = str(fill.get("coin") or "")
+        g = grouped.setdefault(oid, {
+            "coin": coin,
+            "side": "long" if "Long" in direction else "short",
+            "notional": 0.0,
+            "size": 0.0,
+            "closed_pnl": 0.0,
+            "fee": 0.0,
+            "time_ms": ts,
+            "oid": oid,
+            "tid": fill.get("tid"),
+            "dir": direction,
+        })
+        sz = float(fill.get("sz") or 0)
+        px = float(fill.get("px") or 0)
+        g["notional"] += px * sz
+        g["size"] += sz
+        g["closed_pnl"] += float(fill.get("closedPnl") or 0)
+        g["fee"] += float(fill.get("fee") or 0)
+        g["time_ms"] = max(g["time_ms"], ts)
+        if g.get("tid") is None:
+            g["tid"] = fill.get("tid")
+    out = []
+    for g in grouped.values():
+        size = g["size"]
+        g["fill_px"] = (g["notional"] / size) if size else None
+        out.append(g)
+    return out
+
+
+def _already_emitted(state: dict, oid: int) -> bool:
+    return int(oid) in {int(x) for x in state.get("exchange_sl_oids") or []}
+
+
+def emit_exchange_sl(
+    state: dict,
+    coin: str,
+    fill: dict,
+    secret: str | None,
+    dry_run: bool,
+) -> bool:
+    """POST close_sl with exchange_sl_filled so the routine can notify even if price SL was skipped."""
+    oid = int(fill["oid"])
+    if _already_emitted(state, oid):
+        return True
+    cs = state["coins"][coin]
+    price = fill.get("fill_px")
+    payload = {
+        "coin": coin,
+        "signal": "close_sl",
+        "action": "close_sl",
+        "exchange_sl_filled": True,
+        "price": price,
+        "ma5": None,
+        "dev_pct": None,
+        "ts": now_iso(),
+        "timeframe": TIMEFRAME,
+        "armed_peak_dev": None,
+        "fill": {
+            "coin": coin,
+            "side": fill.get("side"),
+            "fill_px": price,
+            "size": fill.get("size"),
+            "closed_pnl": fill.get("closed_pnl"),
+            "fee": fill.get("fee"),
+            "oid": oid,
+            "tid": fill.get("tid"),
+            "time_ms": fill.get("time_ms"),
+            "dir": fill.get("dir"),
+        },
+    }
+    log(
+        f"EXCHANGE_SL coin={coin} oid={oid} px={fmt_px(price) if isinstance(price, float) else price} "
+        f"sz={fill.get('size')} pnl={fill.get('closed_pnl')}" + (" dry-run" if dry_run else "")
+    )
+    if dry_run:
+        state.setdefault("dry_signals", []).append(payload)
+        state.setdefault("exchange_sl_oids", []).append(oid)
+        cs["position"] = "flat"
+        cs["entry_price"] = None
+        cs["pending_until"] = 0.0
+        return True
+    if not secret:
+        log(f"exchange SL webhook skipped coin={coin}: missing secret")
+        return False
+    status = post_signal(secret, payload)
+    if 200 <= status < 300:
+        state.setdefault("exchange_sl_oids", []).append(oid)
+        cs["last_post_ts"] = now_iso()
+        cs["position"] = "flat"
+        cs["entry_price"] = None
+        cs["pending_until"] = time.time() + PENDING_GRACE_SEC
+        return True
+    log(f"exchange SL webhook failed coin={coin} oid={oid}")
+    return False
+
+
+def _stop_fill_for_coin(fills: list[dict], coin: str, after_ms: int | None) -> dict | None:
+    matches = []
+    for fill in fills:
+        if fill.get("coin") != coin:
+            continue
+        if after_ms is not None and int(fill.get("time_ms") or 0) + 5000 < after_ms:
+            continue
+        matches.append(fill)
+    if not matches:
+        return None
+    matches.sort(key=lambda f: int(f.get("time_ms") or 0))
+    return matches[-1]
+
+
+def reconcile_with_hl(
+    state: dict,
+    hl_entries: dict,
+    secret: str | None = None,
+    dry_run: bool = False,
+    stop_fills: list[dict] | None = None,
+) -> dict:
     """Derive in-position state from Hyperliquid unless we just POSTed a signal for the coin.
 
-    Positions on coins outside COINS are logged when the set changes and left alone.
+    If a tracked position disappears because the exchange-native stop filled, POST close_sl
+    with exchange_sl_filled=true. Positions on coins outside COINS are logged and left alone.
     """
     now = time.time()
+    disappeared: list[str] = []
     for coin in COINS:
         cs = state["coins"][coin]
-        if now < float(cs.get("pending_until") or 0.0):
-            continue
         hl = hl_entries.get(coin)
         pos = hl["side"] if hl else "flat"
+        pending = now < float(cs.get("pending_until") or 0.0)
+        if cs["position"] in ("long", "short") and pos == "flat":
+            disappeared.append(coin)
+            continue
+        if pending:
+            continue
         if pos != cs["position"]:
             log(f"reconcile coin={coin} {cs['position']} -> {pos} (from Hyperliquid)")
             cs["position"] = pos
             if pos != "flat":
                 disarm(cs)
         cs["entry_price"] = hl["entry_px"] if hl else None
+
+    if disappeared:
+        if stop_fills is None:
+            try:
+                stop_fills = fetch_stop_sl_closes()
+            except Exception as e:
+                log(f"stop fill lookup error {type(e).__name__}: {e}")
+                stop_fills = []
+        for coin in disappeared:
+            cs = state["coins"][coin]
+            pending = now < float(cs.get("pending_until") or 0.0)
+            after_ms = _parse_iso_ms(cs.get("last_post_ts"))
+            fill = _stop_fill_for_coin(stop_fills or [], coin, after_ms)
+            if fill is not None and not _already_emitted(state, int(fill["oid"])):
+                emit_exchange_sl(state, coin, fill, secret, dry_run)
+                continue
+            if fill is not None and _already_emitted(state, int(fill["oid"])):
+                cs["position"] = "flat"
+                cs["entry_price"] = None
+                continue
+            if pending:
+                # Entry or our own close may still be in flight, and no exchange SL fill yet.
+                continue
+            log(f"reconcile coin={coin} {cs['position']} -> flat (from Hyperliquid)")
+            cs["position"] = "flat"
+            cs["entry_price"] = None
+
     outside = sorted(c for c in hl_entries if c not in state["coins"])
     if outside != state.get("outside_positions"):
         state["outside_positions"] = outside
@@ -792,14 +992,33 @@ def reconcile_with_hl(state: dict, hl_entries: dict) -> dict:
     return state
 
 
-def sync_positions(state: dict) -> bool:
+def scan_startup_exchange_sl(state: dict, secret: str | None, dry_run: bool) -> None:
+    """A restarted monitor starts flat, so look back for recent native SL fills."""
+    try:
+        fills = fetch_stop_sl_closes(lookback_min=90.0)
+    except Exception as e:
+        log(f"startup stop fill lookup error {type(e).__name__}: {e}")
+        return
+    hl_entries = state.get("hl_entries") or {}
+    for fill in fills:
+        coin = str(fill.get("coin") or "")
+        if coin not in state["coins"]:
+            continue
+        if coin in hl_entries:
+            continue
+        if _already_emitted(state, int(fill["oid"])):
+            continue
+        emit_exchange_sl(state, coin, fill, secret, dry_run)
+
+
+def sync_positions(state: dict, secret: str | None = None, dry_run: bool = False) -> bool:
     try:
         hl_entries = fetch_hl_entries()
     except Exception as e:
         log(f"clearinghouseState error {type(e).__name__}: {e}")
         return False
     state["hl_entries"] = hl_entries
-    reconcile_with_hl(state, hl_entries)
+    reconcile_with_hl(state, hl_entries, secret=secret, dry_run=dry_run)
     state["last_ch_sync"] = time.time()
     return True
 
@@ -815,7 +1034,7 @@ def poll_once(state: dict, secret: str | None, dry_run: bool, print_table: bool)
         log(f"allMids error {type(e).__name__}: {e}")
         mids = {}
     if time.time() - float(state.get("last_ch_sync") or 0.0) >= CH_SYNC_SEC or "hl_entries" not in state:
-        if not sync_positions(state):
+        if not sync_positions(state, secret, dry_run):
             stats["errors"] += 1
     hl_entries = state.get("hl_entries") or {}
     if not mids:
@@ -870,7 +1089,8 @@ def main() -> int:
         f"monitor init timeframe={TIMEFRAME} coins={len(COINS)} allow_new_entries={ALLOW_NEW_ENTRIES}"
         + ("" if ALLOW_NEW_ENTRIES else " (新規エントリー停止中、決済監視は継続)")
     )
-    sync_positions(state)
+    sync_positions(state, secret, args.dry_run)
+    scan_startup_exchange_sl(state, secret, args.dry_run)
     seed_errors, seed_elapsed = seed_all(state)
 
     if args.once:

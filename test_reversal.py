@@ -190,5 +190,78 @@ class Reversal(unittest.TestCase):
         self.assertEqual((m.SL_LONG_MULT, m.SL_SHORT_MULT), (0.95, 1.05))
 
 
+
+
+class ExchangeSL(unittest.TestCase):
+    def _fill(self, coin="INIT", oid=11, side="long"):
+        return {
+            "coin": coin,
+            "side": side,
+            "fill_px": 0.21,
+            "size": 10.0,
+            "closed_pnl": -1.2,
+            "fee": 0.01,
+            "time_ms": int(m.time.time() * 1000),
+            "oid": oid,
+            "tid": 99,
+            "dir": "Close Long" if side == "long" else "Close Short",
+            "notional": 2.1,
+        }
+
+    def test_disappeared_position_posts_exchange_sl(self):
+        st, cs = fresh("INIT")
+        cs["position"] = "long"
+        cs["entry_price"] = 0.23
+        cs["pending_until"] = 0
+        with contextlib.redirect_stdout(io.StringIO()):
+            m.reconcile_with_hl(st, {}, secret=None, dry_run=True, stop_fills=[self._fill()])
+        sigs = st.get("dry_signals", [])
+        self.assertEqual(len(sigs), 1)
+        self.assertEqual(sigs[0]["signal"], "close_sl")
+        self.assertEqual(sigs[0]["action"], "close_sl")
+        self.assertTrue(sigs[0]["exchange_sl_filled"])
+        self.assertEqual(sigs[0]["fill"]["oid"], 11)
+        self.assertEqual(cs["position"], "flat")
+
+    def test_disappeared_without_stop_fill_is_silent(self):
+        st, cs = fresh("INIT")
+        cs["position"] = "long"
+        cs["pending_until"] = 0
+        with contextlib.redirect_stdout(io.StringIO()):
+            m.reconcile_with_hl(st, {}, secret=None, dry_run=True, stop_fills=[])
+        self.assertEqual(st.get("dry_signals", []), [])
+        self.assertEqual(cs["position"], "flat")
+
+    def test_pending_entry_not_treated_as_sl(self):
+        st, cs = fresh("INIT")
+        cs["position"] = "long"
+        cs["pending_until"] = m.time.time() + 600
+        with contextlib.redirect_stdout(io.StringIO()):
+            m.reconcile_with_hl(st, {}, secret=None, dry_run=True, stop_fills=[])
+        self.assertEqual(st.get("dry_signals", []), [])
+        self.assertEqual(cs["position"], "long")
+
+    def test_own_close_already_flat_does_not_repost(self):
+        st, cs = fresh("INIT")
+        cs["position"] = "flat"
+        with contextlib.redirect_stdout(io.StringIO()):
+            m.reconcile_with_hl(st, {}, secret=None, dry_run=True, stop_fills=[self._fill()])
+        self.assertEqual(st.get("dry_signals", []), [])
+
+    def test_startup_scan_posts_recent_stop(self):
+        st, cs = fresh("INIT")
+        st["hl_entries"] = {}
+        orig = m.fetch_stop_sl_closes
+        m.fetch_stop_sl_closes = lambda lookback_min=90.0: [self._fill()]
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                m.scan_startup_exchange_sl(st, None, True)
+                m.scan_startup_exchange_sl(st, None, True)
+        finally:
+            m.fetch_stop_sl_closes = orig
+        sigs = st.get("dry_signals", [])
+        self.assertEqual(len(sigs), 1)
+        self.assertTrue(sigs[0]["exchange_sl_filled"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
